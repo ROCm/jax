@@ -42,6 +42,20 @@ def _check_cudnn_backend(fn, *args, **kwargs):
   hlo = lowered.as_text('stablehlo', debug_info=True)
   return '__cudnn$fmha' in hlo
 
+def _fused_attention_skip_reason():
+  """Why the DNN-library attention (implementation='cudnn') cannot run here.
+
+  The kernels come from cuDNN on CUDA and from hipDNN on ROCm. Returns None if
+  they can run.
+  """
+  if jtu.is_device_rocm():
+    return jtu.hipdnn_skip_reason()
+  if not jtu.is_cuda_compute_capability_at_least("8.0"):
+    return "Requires compute capability 8.0 or higher."
+  if jtu.is_cuda_version_at_least(13, 0):
+    return "cuDNN creates no execution plans on CUDA 13.0."
+  return None
+
 _cudnn_dbias_error = 'cuDNN only supports bias gradient'
 
 def quantize_to_qtype(x, q_dtype, compute_dtype, scale):
@@ -307,14 +321,10 @@ class NNFunctionsTest(jtu.JaxTestCase):
       impl=['cudnn', 'xla'],
   )
   def testDotProductAttention(self, dtype, group_num, use_vmap, impl):
-    if impl == 'cudnn' and jtu.is_device_rocm():
-      raise unittest.SkipTest("cuDNN not available on ROCm.")
-    if impl == 'cudnn' and not jtu.is_cuda_compute_capability_at_least("8.0"):
-      raise unittest.SkipTest("Needs compute capability 8.0 or higher.")
+    if impl == 'cudnn' and (reason := _fused_attention_skip_reason()):
+      raise unittest.SkipTest(reason)
     if impl == 'cudnn' and dtype == jnp.float32:
       raise unittest.SkipTest("cuDNN only supports fp16 or bf16.")
-    if impl == 'cudnn' and jtu.is_cuda_version_at_least(13, 0):
-      raise unittest.SkipTest("cuDNN creates no execution plans on CUDA 13.0.")
 
     S = T = 128 if impl == 'cudnn' else 32
     B, N, H, G = 2, 4, 32, group_num
@@ -379,13 +389,17 @@ class NNFunctionsTest(jtu.JaxTestCase):
   def testDotProductAttentionMask(self, mask_mode):
     if isinstance(mask_mode, str):
       mask_mode = (mask_mode,)
-    # ROCm: use XLA implementation instead of cuDNN
-    use_cudnn = jtu.is_device_cuda()
-    if use_cudnn:
-      if not jtu.is_cuda_compute_capability_at_least("8.0"):
-        raise unittest.SkipTest("Requires compute capability 8.0 or higher.")
-      if jtu.is_cuda_version_at_least(13, 0):
-        raise unittest.SkipTest("cuDNN creates no execution plans on CUDA 13.0.")
+    # The DNN-library implementation on CUDA, and on ROCm when hipDNN is
+    # enabled; the XLA implementation otherwise.
+    use_cudnn = jtu.is_device_cuda() or jtu.is_hipdnn_enabled()
+    if use_cudnn and (reason := _fused_attention_skip_reason()):
+      raise unittest.SkipTest(reason)
+    if (jtu.is_hipdnn_enabled() and
+        ('bias' in mask_mode or 'custom' in mask_mode) and len(mask_mode) > 1):
+      # A boolean mask becomes a bias as well.
+      raise unittest.SkipTest(
+          "hipDNN has no backward attention engine for a bias together with "
+          "a causal or padding mask.")
 
     dtype = jnp.bfloat16
     S = T = 128 if use_cudnn else 32
@@ -465,13 +479,11 @@ class NNFunctionsTest(jtu.JaxTestCase):
       use_vmap=[False, True],
   )
   def testDotProductAttentionBiasGradient(self, batch_size, use_vmap):
-    # ROCm: use XLA implementation instead of cuDNN
-    use_cudnn = jtu.is_device_cuda()
-    if use_cudnn:
-      if not jtu.is_cuda_compute_capability_at_least("8.0"):
-        raise unittest.SkipTest("Requires compute capability 8.0 or higher.")
-      if jtu.is_cuda_version_at_least(13, 0):
-        raise unittest.SkipTest("cuDNN creates no execution plans on CUDA 13.0.")
+    # The DNN-library implementation on CUDA, and on ROCm when hipDNN is
+    # enabled; the XLA implementation otherwise.
+    use_cudnn = jtu.is_device_cuda() or jtu.is_hipdnn_enabled()
+    if use_cudnn and (reason := _fused_attention_skip_reason()):
+      raise unittest.SkipTest(reason)
 
     dtype = jnp.bfloat16
     S = 128 if use_cudnn else 32

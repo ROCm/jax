@@ -57,6 +57,7 @@ from jax._src.cloud_tpu_init import (
 from jax._src.interpreters import mlir
 from jax._src.lax import lax
 from jax._src.lib import cuda_versions
+from jax._src.lib import rocm_versions
 from jax._src.lib.mlir.dialects import hlo
 from jax._src.numpy.util import promote_dtypes, promote_dtypes_inexact
 from jax._src.public_test_util import (  # noqa: F401
@@ -395,6 +396,52 @@ def is_device_rocm() -> bool:
 
 def is_device_cuda() -> bool:
   return 'cuda' in xla_bridge.get_backend().platform_version
+
+def is_hipdnn_enabled() -> bool:
+  """Whether the tests run on ROCm with XLA's hipDNN graph backend enabled.
+
+  XLA reads --xla_gpu_enable_hipdnn from XLA_FLAGS when it is first used, so
+  the flag has to be in the environment before JAX initializes its backends.
+  """
+  if not is_device_rocm():
+    return False
+  enabled = False
+  for flag in os.environ.get('XLA_FLAGS', '').split():
+    name, _, value = flag.lstrip('-').partition('=')
+    if name == 'xla_gpu_enable_hipdnn':
+      enabled = value.lower() in ('', 'true', '1')
+  return enabled
+
+def hipdnn_version() -> int | None:
+  """The version of the hipDNN installed with ROCm, or None if there is none.
+
+  Composed like a cuDNN version: 500 is hipDNN 0.5.0.
+  """
+  if rocm_versions is None:
+    return None
+  try:
+    return rocm_versions.hipdnn_get_version()
+  except RuntimeError:
+    return None
+
+def hipdnn_skip_reason(needs_xla_flag: bool = True) -> str | None:
+  """Why the kernels that come from hipDNN cannot run on the ROCm device.
+
+  These are the fused attention kernels, which have no other implementation on
+  ROCm. hipDNN is an optional part of ROCm, and XLA only uses it in the modules
+  it compiles with --xla_gpu_enable_hipdnn. Tests that do not enable it for
+  the functions they compile need it in XLA_FLAGS (`needs_xla_flag`). Returns
+  None if the kernels can run.
+  """
+  if needs_xla_flag and not is_hipdnn_enabled():
+    return ("On ROCm the fused attention kernels come from hipDNN: needs "
+            "XLA_FLAGS=--xla_gpu_enable_hipdnn=true.")
+  version = hipdnn_version()
+  if version is None:
+    return "hipDNN is not detected."
+  if version < 500:
+    return "Requires hipDNN >= 0.5.0."
+  return None
 
 def is_device_oneapi() -> bool:
   return 'oneapi' in xla_bridge.get_backend().platform_version

@@ -14,6 +14,7 @@
 
 from functools import partial
 from absl.testing import absltest
+from absl.testing import parameterized
 
 import numpy as np
 import jax
@@ -274,17 +275,34 @@ def sdpa_train_fp8(
   return out[0], (query_grad, key_grad, value_grad)
 
 
+def _fused_attention_skip_reason():
+  """Why the fused attention kernels cannot run on the device under test.
+
+  They come from cuDNN on CUDA and from hipDNN on ROCm. Returns None if they
+  can run.
+  """
+  if jtu.is_device_rocm():
+    return jtu.hipdnn_skip_reason()
+  if not jtu.is_cuda_compute_capability_at_least("8.0"):
+    return "Requires at least Ampere arch"
+  return None
+
+
+_HIPDNN_NO_FP8 = ("hipDNN has no FP8 attention engine; the FP8 attention "
+                  "primitives are lowered on CUDA only.")
+
+
 class DotProductAttentionTest(jtu.JaxTestCase):
   def setUp(self):
     super().setUp()
-    if not jtu.is_cuda_compute_capability_at_least("8.0"):
-      self.skipTest("Requires at least Ampere arch")
+    if reason := _fused_attention_skip_reason():
+      self.skipTest(reason)
     self.enter_context(jtu.ignore_warning(
         category=DeprecationWarning, message='`with mesh:` context manager'))
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_sdpa_large_head_size(self):
-    if not jtu.is_cuda_compute_capability_equal("9.0"):
+    if jtu.is_device_cuda() and not jtu.is_cuda_compute_capability_equal("9.0"):
       self.skipTest("Requires Hopper arch")
 
     B, T, N, H = 2, 64, 2, 256
@@ -309,6 +327,8 @@ class DotProductAttentionTest(jtu.JaxTestCase):
     self.assertArraysAllClose(grads_ref[2], grads_ans[2], rtol=2e-1, atol=2e-1)
 
   def test_sdpa_flex_attention(self):
+    if jtu.is_device_rocm():
+      self.skipTest("hipDNN has no attention engine with a score modifier.")
     if not jtu.is_cuda_compute_capability_at_least("9.0"):
       self.skipTest("Requires at least Hopper arch")
     try:
@@ -356,9 +376,11 @@ class DotProductAttentionTest(jtu.JaxTestCase):
       block_size=[64, 128],
       dtype=[jnp.float16, jnp.bfloat16]
   )
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_sdpa_paged_attention(self, batch_size, q_seq_len, kv_seq_len,
                                 num_heads, head_dim, block_size, dtype):
+    if jtu.is_device_rocm():
+      self.skipTest("hipDNN has no paged attention engine.")
 
     keys = jax.random.split(jax.random.key(0), 5)
     blocks_per_batch = kv_seq_len // block_size
@@ -435,13 +457,13 @@ class DotProductAttentionBatchingTest(jtu.JaxTestCase):
     out_ref = jax.eval_shape(xla_fn, *args)
     self.assertEqual(self._shapes(out), self._shapes(out_ref))
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_jacobian(self):
     # The reported case: unbatched residuals with a batched cotangent.
     q, k, v = self._make_qkv()
     self._check_matches_xla(jax.jacobian, q, k, v)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_vmap_partial_in_axes(self):
     # Only query carries the vmap axis; its size (3) differs from the
     # per-example batch (2) so a mixed-up axis would change the shape.
@@ -450,7 +472,7 @@ class DotProductAttentionBatchingTest(jtu.JaxTestCase):
     self._check_matches_xla(
         lambda f: jax.vmap(f, in_axes=(0, None, None)), qb, k, v)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_vmap_of_vjp(self):
     # Shared primals, batched cotangents, decoupled from jacobian's basis.
     q, k, v = self._make_qkv()
@@ -464,7 +486,7 @@ class DotProductAttentionBatchingTest(jtu.JaxTestCase):
 
     self._check_matches_xla(transform, cts)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_vmap_of_grad(self):
     # A reduction cotangent reaches the backward batcher unbatched even
     # when all primals are batched.
@@ -477,7 +499,7 @@ class DotProductAttentionBatchingTest(jtu.JaxTestCase):
 
     self._check_matches_xla(transform, qb, kb, vb)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_jacobian_with_bias(self):
     # Bias with an explicit batch dim; also covers dbias labeling.
     q, k, v = self._make_qkv()
@@ -486,7 +508,7 @@ class DotProductAttentionBatchingTest(jtu.JaxTestCase):
     self._check_matches_xla(
         lambda f: jax.jacobian(partial(f, q, k, v)), bias)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_vmap_of_grad_shared_bias(self):
     # A batch-1 (shared) bias exercises the tile-and-resum dbias path.
     q, k, v = self._make_qkv()
@@ -501,7 +523,7 @@ class DotProductAttentionBatchingTest(jtu.JaxTestCase):
 
     self._check_matches_xla(transform, qb, kb, vb, bias)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_jacobian_with_mask(self):
     # mask= becomes a batch-1 bias internally (shared-bias tiling path).
     q, k, v = self._make_qkv()
@@ -509,7 +531,7 @@ class DotProductAttentionBatchingTest(jtu.JaxTestCase):
     self._check_matches_xla(
         lambda f: jax.jacobian(lambda q_: f(q_, k, v, mask=mask)), q)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_jacobian_gqa_unequal_seqlen(self):
     # GQA with unequal seq lengths so mixed-up dims cannot cancel out.
     keys = jax.random.split(jax.random.key(0), 3)
@@ -518,22 +540,22 @@ class DotProductAttentionBatchingTest(jtu.JaxTestCase):
     v = jax.random.normal(keys[2], (2, 6, 8, 32), dtype=jnp.float16)
     self._check_matches_xla(jax.jacobian, q, k, v)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_all_batched_vmap(self):
     # The previously working fully-batched case must stay intact.
     q, k, v = self._make_qkv()
     qb, kb, vb = (jnp.stack([x, x, x]) for x in (q, k, v))
     self._check_matches_xla(jax.vmap, qb, kb, vb)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_sdpa_mixed_batching_values(self):
     # Execution-mode companion of the trace-level tests above: checks
     # values, not just shapes. Lives in this class rather than
     # DotProductAttentionTest for its dtype promotion config: the xla
     # reference implementation of jax.nn.dot_product_attention promotes
     # bfloat16 logits to float32, which strict mode rejects.
-    if not jtu.is_cuda_compute_capability_at_least("8.0"):
-      self.skipTest("Requires at least Ampere arch")
+    if reason := _fused_attention_skip_reason():
+      self.skipTest(reason)
     if jtu.is_cuda_version_at_least(13, 0):
       self.skipTest("cuDNN creates no execution plans on CUDA 13.0.")
     keys = jax.random.split(jax.random.key(0), 3)
@@ -573,6 +595,8 @@ class DotProductAttentionF8BatchingTest(jtu.JaxTestCase):
 
   def setUp(self):
     super().setUp()
+    if jtu.is_device_rocm():
+      self.skipTest(_HIPDNN_NO_FP8)
     try:
       check_cudnn_version()
     except RuntimeError as e:
@@ -667,6 +691,8 @@ class DotProductAttentionF8Test(jtu.JaxTestCase):
 
   def setUp(self):
     super().setUp()
+    if jtu.is_device_rocm():
+      self.skipTest(_HIPDNN_NO_FP8)
     try:
       self.cudnn_version = check_cudnn_version()
     except RuntimeError as e:
@@ -876,7 +902,7 @@ class DotProductAttentionDbiasTest(jtu.JaxTestCase):
     return [jax.random.normal(key, (2, 4, 16, 32), dtype=jnp.float16)
             for key in keys]
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_bool_mask_only_skips_dbias(self):
     q, k, v = self._make_qkv()
     mask = jnp.tril(jnp.ones((4, 4), dtype=jnp.bool_))[None, None]
@@ -890,7 +916,7 @@ class DotProductAttentionDbiasTest(jtu.JaxTestCase):
     self.assertTrue(has_bias)
     self.assertFalse(has_dbias)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_bias_keeps_dbias(self):
     q, k, v = self._make_qkv()
     bias = jnp.zeros((1, 16, 4, 4), dtype=jnp.float16)
@@ -908,7 +934,7 @@ class DotProductAttentionDbiasTest(jtu.JaxTestCase):
     dbias = jax.eval_shape(jax.grad(f, argnums=3), q, k, v, bias)
     self.assertEqual(dbias.shape, bias.shape)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_bool_mask_with_bias_keeps_dbias(self):
     q, k, v = self._make_qkv()
     bias = jnp.zeros((1, 16, 4, 4), dtype=jnp.float16)
@@ -924,7 +950,7 @@ class DotProductAttentionDbiasTest(jtu.JaxTestCase):
     self.assertTrue(has_bias)
     self.assertTrue(has_dbias)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_float_mask_keeps_dbias(self):
     # A non-boolean mask is used as an additive term, so it is differentiable
     # and its gradient must remain available.
@@ -939,6 +965,143 @@ class DotProductAttentionDbiasTest(jtu.JaxTestCase):
         jax.grad(f, argnums=3), q, k, v, fmask)
     self.assertTrue(has_bias)
     self.assertTrue(has_dbias)
+
+
+class HipdnnAttentionTest(jtu.JaxTestCase):
+  """Fused attention through hipDNN on ROCm, enabled for single functions.
+
+  XLA runs the __cudnn$fmha* custom calls with hipDNN in the modules that are
+  compiled with xla_gpu_enable_hipdnn. The tests above get that option from
+  XLA_FLAGS. These pass it to jax.jit as a compiler option, so they need
+  nothing in the environment. The custom calls have no other implementation on
+  ROCm: a function that returns a result computed it with hipDNN.
+  """
+
+  # Routing these custom calls to hipDNN is opt-in.
+  HIPDNN_OPTIONS = {"xla_gpu_enable_hipdnn": True}
+
+  def setUp(self):
+    super().setUp()
+    if not jtu.test_device_matches(["rocm"]):
+      self.skipTest("hipDNN attention is a ROCm path.")
+    if reason := jtu.hipdnn_skip_reason(needs_xla_flag=False):
+      self.skipTest(reason)
+
+  def _qkv(self, dtype, B=2, T=128, S=128, N=4, H=64):
+    keys = jax.random.split(jax.random.key(0), 3)
+    query = jax.random.normal(keys[0], (B, T, N, H), dtype=dtype)
+    key = jax.random.normal(keys[1], (B, S, N, H), dtype=dtype)
+    value = jax.random.normal(keys[2], (B, S, N, H), dtype=dtype)
+    return query, key, value
+
+  @staticmethod
+  def _attention_ref(query, key, value, bias, is_causal, scale):
+    # sdpa_ref above replaces the caller's bias with the causal mask rather
+    # than adding to it, so a bias combined with a causal mask needs its own
+    # reference.
+    logits = jnp.einsum("bqhd,bkhd->bhqk", query, key,
+                        preferred_element_type=jnp.float32) * scale
+    if bias is not None:
+      logits += bias.astype(jnp.float32)
+    if is_causal:
+      T, S = logits.shape[-2:]
+      row = jax.lax.broadcasted_iota(np.int32, (T, S), 0)
+      col = jax.lax.broadcasted_iota(np.int32, (T, S), 1)
+      logits = jnp.where(col <= row, logits, -jnp.inf)
+    probs = jax.nn.softmax(logits, axis=-1).astype(query.dtype)
+    return jnp.einsum("bhqk,bkhd->bqhd", probs, value,
+                      preferred_element_type=jnp.float32).astype(query.dtype)
+
+  @parameterized.product(
+      dtype=[jnp.bfloat16, jnp.float16],
+      mask_type=[MaskType.NO_MASK, MaskType.CAUSAL],
+      has_bias=[False, True],
+  )
+  def test_sdpa_inference(self, dtype, mask_type, has_bias):
+    query, key, value = self._qkv(dtype)
+    N, T, S = query.shape[2], query.shape[1], key.shape[1]
+    bias = (jax.random.normal(jax.random.key(1), (1, N, T, S), dtype=dtype)
+            if has_bias else None)
+
+    out = jax.jit(partial(dot_product_attention, scale=0.5,
+                          mask_type=mask_type, dropout_rate=0),
+                  compiler_options=self.HIPDNN_OPTIONS)(
+                      query, key, value, bias)
+    out_ref = jax.jit(partial(self._attention_ref, is_causal=
+                              mask_type == MaskType.CAUSAL, scale=0.5))(
+                                  query, key, value, bias)
+    self.assertArraysAllClose(out, out_ref, rtol=1e-2, atol=1e-2)
+
+  def test_sdpa_inference_with_padding(self):
+    query, key, value = self._qkv(jnp.bfloat16)
+    B, T, S = query.shape[0], query.shape[1], key.shape[1]
+    # sdpa_ref masks the second half of both sequences.
+    q_seqlen = jnp.full((B,), T // 2, dtype=jnp.int32)
+    kv_seqlen = jnp.full((B,), S // 2, dtype=jnp.int32)
+
+    out = jax.jit(partial(dot_product_attention, scale=0.5, dropout_rate=0,
+                          mask_type=MaskType.PADDING, q_seqlen=q_seqlen,
+                          kv_seqlen=kv_seqlen),
+                  compiler_options=self.HIPDNN_OPTIONS)(query, key, value)
+    out_ref = jax.jit(partial(sdpa_ref, scale=0.5, dropout_rate=0,
+                              mask_type=MaskType.PADDING))(query, key, value)
+    self.assertArraysAllClose(out, out_ref, rtol=1e-2, atol=1e-2)
+
+  def test_sdpa_inference_with_sliding_window(self):
+    query, key, value = self._qkv(jnp.bfloat16)
+    # As with cuDNN, the window length only bounds how far back a query
+    # attends. The causal mask is what keeps it from attending ahead, and
+    # sdpa_ref's window has both bounds.
+    out = jax.jit(partial(dot_product_attention, scale=0.5, dropout_rate=0,
+                          mask_type=MaskType.CAUSAL, sliding_window_length=4),
+                  compiler_options=self.HIPDNN_OPTIONS)(query, key, value)
+    out_ref = jax.jit(partial(sdpa_ref, scale=0.5, dropout_rate=0,
+                              sliding_window_length=4))(query, key, value)
+    self.assertArraysAllClose(out, out_ref, rtol=1e-2, atol=1e-2)
+
+  def test_sdpa_dropout(self):
+    # hipDNN draws its dropout mask from a stream of its own, so the result
+    # can only be compared with the one without dropout.
+    query, key, value = self._qkv(jnp.bfloat16)
+    sdpa = lambda rate: jax.jit(
+        partial(dot_product_attention, scale=0.5, dropout_rate=rate),
+        compiler_options=self.HIPDNN_OPTIONS)(query, key, value)
+    out = sdpa(0.1).astype(jnp.float32)
+    out_without_dropout = sdpa(0.).astype(jnp.float32)
+    self.assertTrue(bool(jnp.all(jnp.isfinite(out))))
+    self.assertFalse(bool(jnp.all(out == out_without_dropout)))
+
+  def test_sdpa_lowers_to_custom_call(self):
+    query, key, value = self._qkv(jnp.bfloat16)
+    hlo = jax.jit(dot_product_attention).lower(query, key, value).as_text()
+    self.assertIn("__cudnn$fmhaSoftmax", hlo)
+
+  @parameterized.product(
+      dtype=[jnp.bfloat16, jnp.float16],
+      mask_type=[MaskType.NO_MASK, MaskType.CAUSAL],
+  )
+  def test_sdpa_training(self, dtype, mask_type):
+    query, key, value = self._qkv(dtype)
+    grad = jax.random.normal(jax.random.key(1), query.shape, dtype=dtype)
+
+    out, grads = jax.jit(partial(sdpa_train, scale=0.5, mask_type=mask_type,
+                                 dropout_rate=0),
+                         compiler_options=self.HIPDNN_OPTIONS)(
+                             query, key, value, grad)
+    out_ref, grads_ref = jax.jit(partial(
+        sdpa_train_ref, scale=0.5, mask_type=mask_type, dropout_rate=0))(
+            query, key, value, grad)
+    self.assertArraysAllClose(out, out_ref, rtol=1e-2, atol=1e-2)
+    for ans, ref in zip(grads, grads_ref):
+      self.assertArraysAllClose(ans, ref, rtol=2e-1, atol=2e-1)
+
+  def test_sdpa_needs_the_option(self):
+    if jtu.is_hipdnn_enabled():
+      self.skipTest("hipDNN is enabled for every function by XLA_FLAGS.")
+    query, key, value = self._qkv(jnp.bfloat16)
+    # XLA's error names the flag.
+    with self.assertRaisesRegex(Exception, "xla_gpu_enable_hipdnn=true"):
+      jax.jit(dot_product_attention)(query, key, value)
 
 
 if __name__ == "__main__":

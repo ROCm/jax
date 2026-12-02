@@ -2507,6 +2507,15 @@ jax_py_test(
     deps = ["//jax"] + py_deps("absl/testing"),
 )
 
+# hipDNN on ROCm. The test starts the processes it compares itself, with and
+# without --xla_gpu_enable_hipdnn in XLA_FLAGS.
+jax_multiplatform_test(
+    name = "rocm_hipdnn_test",
+    srcs = ["rocm_hipdnn_test.py"],
+    enable_backends = ["gpu"],
+    deps = py_deps("absl/testing"),
+)
+
 jax_multiplatform_test(
     name = "xla_metadata_test",
     srcs = ["xla_metadata_test.py"],

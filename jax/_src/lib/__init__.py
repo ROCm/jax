@@ -161,6 +161,11 @@ for pkg_name in ['jax_cuda13_plugin', 'jax_cuda12_plugin', 'jaxlib.cuda']:
   else:
     break
 
+# The ROCm counterpart, from whichever ROCm plugin is installed: the versions
+# of the HIP runtime and of hipDNN.
+rocm_versions: ModuleType | None = plugin_support.import_from_plugin(
+    'rocm', '_versions')
+
 import jaxlib.gpu_solver as gpu_solver  # noqa: F401
 import jaxlib.gpu_sparse as gpu_sparse  # noqa: F401
 import jaxlib.gpu_prng as gpu_prng  # noqa: F401
