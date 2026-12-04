@@ -33,14 +33,14 @@ archive_override(
 bazel_dep(name = "xla")
 archive_override(
     module_name = "xla",
-    integrity = "sha256-xj6Gtd6RgYVj5Y23lk+PUH7SXnzuSTMx2j3n5t5okZg=",
+    integrity = "sha256-nIoOn3kG0A9nPwEZjsVf0va/djz0wpz6yBiITNTxERA=",
     patch_strip = 1,
     patches = [
         "//third_party:xla/xpu_triton_hook.patch",
         "//third_party:xla/nvptx_compiler_target.patch",
     ],
-    strip_prefix = "xla-a3b9f1f9bb41135cb0ab460180ad42b6efd144a3",
-    urls = ["https://github.com/ROCm/xla/archive/a3b9f1f9bb41135cb0ab460180ad42b6efd144a3.tar.gz"],
+    strip_prefix = "xla-a6c557931ec17a5ed6bc28db94e792f7f5609fad",
+    urls = ["https://github.com/ROCm/xla/archive/a6c557931ec17a5ed6bc28db94e792f7f5609fad.tar.gz"],
 )
 
 # flatbuffers transitively depends on aspect_rules_esbuild 0.21.0, which is incompatible with Bazel 9.
