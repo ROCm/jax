@@ -36,7 +36,6 @@ export gpu_count=$(rocminfo | egrep -c "Device Type:\s+GPU")
 echo "Number of GPUs detected: $gpu_count"
 
 export num_processes=$((gpu_count * 4))
-echo "Number of processes to run: $num_processes"
 
 # Cap the workers by host memory: a pytest worker can peak at ~7 GiB of host
 # RAM, and too many of them exhaust RAM and swap on hosts with little memory per
@@ -46,8 +45,9 @@ echo "Number of processes to run: $num_processes"
 # JAXCI_ROCM_MEM_PER_WORKER_MIB overrides the budget; 0 disables the cap.
 mem_per_worker_mib=${JAXCI_ROCM_MEM_PER_WORKER_MIB:-7680}
 if [[ ! "$mem_per_worker_mib" =~ ^(0|[1-9][0-9]{0,6})$ ]]; then
-  echo "Ignoring JAXCI_ROCM_MEM_PER_WORKER_MIB=$mem_per_worker_mib, not a whole number of MiB" >&2
-  mem_per_worker_mib=7680
+  echo "JAXCI_ROCM_MEM_PER_WORKER_MIB=$mem_per_worker_mib must be a whole number of MiB from 0 to 9999999" >&2
+  unset mem_per_worker_mib
+  return 1
 fi
 mem_kib=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)
 [[ "$mem_kib" =~ ^[1-9][0-9]{0,15}$ ]] || mem_kib=""
@@ -63,9 +63,10 @@ if [[ -n "$mem_kib" ]] && (( mem_per_worker_mib > 0 )); then
   max_by_mem=$((mem_kib / 1024 / mem_per_worker_mib))
   (( max_by_mem >= 1 )) || max_by_mem=1
   (( num_processes <= max_by_mem )) || num_processes=$max_by_mem
-  echo "Memory: $((mem_kib / 1048576)) GiB, memory cap: $max_by_mem, processes: $num_processes"
+  echo "Memory: $((mem_kib / 1048576)) GiB, memory cap: $max_by_mem"
 fi
 unset mem_per_worker_mib mem_kib f limit max_by_mem
+echo "Number of processes to run: $num_processes"
 
 export JAX_ENABLE_ROCM_XDIST="$gpu_count"
 export XLA_PYTHON_CLIENT_ALLOCATOR=address
