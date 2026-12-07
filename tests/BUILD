@@ -2553,6 +2553,19 @@ jax_multiplatform_test(
 )
 
 jax_multiplatform_test(
+    name = "hipdnn_conv_fusion_test",
+    srcs = ["hipdnn_conv_fusion_test.py"],
+    enable_backends = ["gpu"],
+    shard_count = {
+        "gpu": 4,
+    },
+    deps = py_deps([
+        "absl/testing",
+        "numpy",
+    ]),
+)
+
+jax_multiplatform_test(
     name = "scaled_matmul_stablehlo_test",
     srcs = ["scaled_matmul_stablehlo_test.py"],
     enable_backends = ["gpu"],

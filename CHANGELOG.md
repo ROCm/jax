@@ -37,6 +37,10 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
   * Added {func}`jax.scipy.special.betaincinv`, the inverse of the regularized
     incomplete beta function in its last argument, with gradients with respect
     to that argument only, like {func}`jax.scipy.special.betainc`.
+  * On AMD GPUs, convolutions can run through hipDNN instead of MIOpen. This
+    is experimental and off by default; set
+    `XLA_FLAGS=--xla_gpu_enable_hipdnn=true` to try it with a ROCm
+    installation that includes hipDNN. See {ref}`install-amd-gpu`.
 * Breaking changes
   * JAX now requires ml_dtypes version 0.7.0 or newer.
 * Deprecations

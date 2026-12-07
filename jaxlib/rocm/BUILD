@@ -590,6 +590,26 @@ rocm_nanobind_extension(
     ],
 )
 
+rocm_nanobind_extension(
+    name = "_versions",
+    srcs = ["versions.cc"],
+    copts = [
+        "-fexceptions",
+        "-fno-strict-aliasing",
+    ],
+    enable_stub_generation = False,
+    features = ["-use_header_modules"],
+    module_name = "_versions",
+    deps = [
+        "@local_config_rocm//rocm:rocm_headers",
+        # Outside of a wheel, the other modules get the run path to the ROCm
+        # libraries from the libraries they link. This one links none and
+        # needs that run path to load hipDNN by its name.
+        "@local_config_rocm//rocm:rocm_rpath",
+        "@nanobind",
+    ],
+)
+
 py_library(
     name = "rocm_gpu_support",
     deps = [
@@ -601,6 +621,7 @@ py_library(
         ":_solver",
         ":_sparse",
         ":_triton",
+        ":_versions",
     ],
 )
 

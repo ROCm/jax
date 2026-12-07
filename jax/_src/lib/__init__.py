@@ -161,6 +161,9 @@ for pkg_name in ['jax_cuda13_plugin', 'jax_cuda12_plugin', 'jaxlib.cuda']:
   else:
     break
 
+rocm_versions: ModuleType | None = plugin_support.import_from_plugin(
+    'rocm', '_versions')
+
 import jaxlib.gpu_solver as gpu_solver  # noqa: F401
 import jaxlib.gpu_sparse as gpu_sparse  # noqa: F401
 import jaxlib.gpu_prng as gpu_prng  # noqa: F401

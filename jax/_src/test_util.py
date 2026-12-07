@@ -57,6 +57,7 @@ from jax._src.cloud_tpu_init import (
 from jax._src.interpreters import mlir
 from jax._src.lax import lax
 from jax._src.lib import cuda_versions
+from jax._src.lib import rocm_versions
 from jax._src.lib.mlir.dialects import hlo
 from jax._src.numpy.util import promote_dtypes, promote_dtypes_inexact
 from jax._src.public_test_util import (  # noqa: F401
@@ -533,6 +534,15 @@ def is_cuda_version_at_least(major: int, minor: int) -> bool:
   return (
       cuda_versions is not None
       and cuda_versions.cuda_runtime_get_version() >= major * 1000 + minor * 10
+  )
+
+def is_hipdnn_available() -> bool:
+  """Whether XLA can use hipDNN: the ROCm plugin was built with it and the
+  hipDNN library is found at run time. A ROCm installation may have neither."""
+  return (
+      rocm_versions is not None
+      and rocm_versions.hipdnn_build_version() > 0
+      and rocm_versions.hipdnn_get_version() is not None
   )
 
 # Artificial shared memory size used for some tests. 99 KiB is the limit for compute

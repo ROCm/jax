@@ -367,6 +367,25 @@ the `librocm_sysdeps_*` libraries required by the plugin.
 For generally available releases, use the pre-installed-ROCm path
 [above](#pip-installation-amd-gpu-rocm-pre-installed).
 
+### Convolutions with hipDNN (experimental)
+
+On AMD GPUs JAX runs convolutions with MIOpen. With a ROCm installation that
+includes hipDNN, they can run through hipDNN instead:
+
+```bash
+XLA_FLAGS=--xla_gpu_enable_hipdnn=true python3 my_program.py
+```
+
+Like any XLA flag, it can also be set for one function, see
+{ref}`jax-201-compiler-flags`.
+
+This is experimental and off by default. It applies to convolutions of
+`float16`, `bfloat16` and `float32` arrays with one to three spatial
+dimensions, and to their gradients; MIOpen runs all others as before. hipDNN
+has to be part of the ROCm installation both when the JAX ROCm wheels are
+built and when they are used: with the flag set, compiling a function for a
+GPU fails without it, with an error that says what is missing.
+
 (docker-containers-amd-gpu)=
 ### AMD GPU Docker containers
 
