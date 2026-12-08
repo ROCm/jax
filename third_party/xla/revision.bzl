@@ -21,5 +21,5 @@
 #    and update XLA_SHA256 with the result.
 
 # buildifier: disable=module-docstring
-XLA_COMMIT = "9b3c17bf21bf748f67f9c2f2581f4d56b99faa6b"
-XLA_SHA256 = "a36ad25e89638b76a6280fc2aac17ad6b9156aeb25b31e021d9afde4fc250277"
+XLA_COMMIT = "d6f76716aabdf4d43cb390841d919dafa1951bec"
+XLA_SHA256 = "c6cc486d25b694a063ba48406a21f08d4ada5ae0e8df15b105fcbf9de190326e"
