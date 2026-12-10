@@ -591,6 +591,42 @@ rocm_nanobind_extension(
     ],
 )
 
+# The versions of hipDNN. hipDNN is an optional part of ROCm, so nothing here
+# links against it: versions_helpers.cc loads its backend library when its
+# version is asked for.
+cc_library(
+    name = "versions_helpers",
+    srcs = ["versions_helpers.cc"],
+    hdrs = ["versions_helpers.h"],
+    copts = [
+        "-fexceptions",
+        "-fno-strict-aliasing",
+    ],
+    features = ["-use_header_modules"],
+    deps = [
+        ":hip_vendor",
+        "@com_google_absl//absl/synchronization",
+        "@local_config_rocm//rocm:hip_runtime",
+        "@local_config_rocm//rocm:rocm_config",
+    ],
+)
+
+rocm_nanobind_extension(
+    name = "_versions",
+    srcs = ["versions.cc"],
+    copts = [
+        "-fexceptions",
+        "-fno-strict-aliasing",
+    ],
+    enable_stub_generation = False,
+    features = ["-use_header_modules"],
+    module_name = "_versions",
+    deps = [
+        ":versions_helpers",
+        "@nanobind",
+    ],
+)
+
 py_library(
     name = "rocm_gpu_support",
     deps = [
@@ -602,6 +638,7 @@ py_library(
         ":_solver",
         ":_sparse",
         ":_triton",
+        ":_versions",
     ],
 )
 

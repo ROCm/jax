@@ -2507,6 +2507,19 @@ jax_py_test(
     deps = ["//jax"] + py_deps("absl/testing"),
 )
 
+# hipDNN on ROCm devices. The test enables hipDNN for the functions that it
+# compiles, and runs what depends on XLA_FLAGS in processes of their own.
+jax_multiplatform_test(
+    name = "rocm_hipdnn_test",
+    srcs = ["rocm_hipdnn_test.py"],
+    enable_backends = ["gpu"],
+    shard_count = 4,
+    deps = py_deps([
+        "absl/testing",
+        "numpy",
+    ]),
+)
+
 jax_multiplatform_test(
     name = "xla_metadata_test",
     srcs = ["xla_metadata_test.py"],

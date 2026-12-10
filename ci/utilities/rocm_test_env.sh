@@ -61,6 +61,11 @@ export XLA_PYTHON_CLIENT_PREALLOCATE=false
 # fails the topology fingerprint check. Remove once amd-smi is fixed.
 export XLA_PJRT_GPU_VALIDATE_TOPOLOGY=0
 export XLA_FLAGS="--xla_gpu_force_compilation_parallelism=1 --xla_gpu_enable_nccl_comm_splitting=false --xla_gpu_enable_command_buffer= --xla_gpu_blas_max_algorithms=8"
+# hipDNN is used by the runs that ask for it alone: XLA leaves it unloaded
+# otherwise.
+if [[ "$JAXCI_ROCM_ENABLE_HIPDNN" == 1 ]]; then
+  export XLA_FLAGS="$XLA_FLAGS --xla_gpu_enable_hipdnn=true"
+fi
 
 # Deselected by both subsets, listed here so the two runs cannot drift apart.
 # Expanded unquoted by the callers, which is why no entry may contain a space.

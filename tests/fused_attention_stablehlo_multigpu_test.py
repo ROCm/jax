@@ -276,13 +276,32 @@ def sdpa_train_fp8(
   return out[0], (query_grad, key_grad, value_grad)
 
 
+def _fused_attention_skip_reason():
+  """Why the fused attention kernels cannot run on the device under test.
+
+  They come from cuDNN on CUDA and from hipDNN on ROCm. Returns None if they
+  can run.
+  """
+  if jtu.is_device_rocm():
+    return jtu.hipdnn_skip_reason()
+  if not jtu.is_cuda_compute_capability_at_least("8.0"):
+    return "Requires at least Ampere arch"
+  if jtu.is_cuda_version_at_least(13, 0):
+    return "cuDNN creates no execution plans on CUDA 13.0."
+  return None
+
+
+def _is_cuda_older_than_hopper():
+  # hipDNN, which runs the fused attention on ROCm, has no such requirement.
+  return (jtu.is_device_cuda() and
+          not jtu.is_cuda_compute_capability_at_least("9.0"))
+
+
 class DotProductAttentionTest(jtu.JaxTestCase):
   def setUp(self):
     super().setUp()
-    if not jtu.is_cuda_compute_capability_at_least("8.0"):
-      self.skipTest("Requires at least Ampere arch")
-    if jtu.is_cuda_version_at_least(13, 0):
-      self.skipTest("cuDNN creates no execution plans on CUDA 13.0.")
+    if reason := _fused_attention_skip_reason():
+      self.skipTest(reason)
     self.enter_context(jtu.ignore_warning(
         category=DeprecationWarning, message='`with mesh:` context manager'))
 
@@ -299,7 +318,7 @@ class DotProductAttentionTest(jtu.JaxTestCase):
       scale=[0.5],
       dtype=[jnp.float16, jnp.bfloat16]
   )
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_sdpa(self, batch_size: int, seq_len: int, num_heads: int,
                 head_dim: int, use_mask: bool, use_bias: bool, mask_type: MaskType,
                 is_bnth: bool, dropout_rate: float, scale: float, dtype: jnp.dtype):
@@ -307,6 +326,11 @@ class DotProductAttentionTest(jtu.JaxTestCase):
       self.skipTest("Require at least 4 devices to run sharding tests.")
     if use_mask and mask_type != MaskType.NO_MASK:
       self.skipTest("Either pass in mask or generate mask directly in cuDNN.")
+    if (jtu.is_device_rocm() and head_dim == 128 and not use_bias and
+        not use_mask):
+      # TODO: Remove once the ASM SDPA engine of hipDNN, which runs this case,
+      # loads its kernels for each device rather than once for a process.
+      self.skipTest("hipDNN runs this attention on one device of a process.")
     k1, k2, k3, k4, k5, k6 = jax.random.split(jax.random.key(0), 6)
     if is_bnth:
       qkv_shape = (batch_size, num_heads, seq_len, head_dim)
@@ -392,7 +416,7 @@ class DotProductAttentionTest(jtu.JaxTestCase):
       self.assertArraysAllClose(
         value_grad_ref, value_grad, rtol=2e-1, atol=2e-1)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_sdpa_inference(self):
     if jax.device_count() < 4:
       self.skipTest("Requires more than 4 devices.")
@@ -434,10 +458,12 @@ class DotProductAttentionTest(jtu.JaxTestCase):
       out_ref = jitted_sdpa_inference_ref(query, key, value)
       self.assertArraysAllClose(out_ref, out, rtol=2e-2, atol=2e-2)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_sdpa_flex_attention_train(self):
     if len(jax.local_devices()) < 4:
       self.skipTest("Require at least 4 devices to run sharding tests.")
+    if jtu.is_device_rocm():
+      self.skipTest("hipDNN does not support score_mod (flex attention).")
     if not jtu.is_cuda_compute_capability_at_least("9.0"):
       self.skipTest("Requires at least Hopper arch")
     try:
@@ -502,7 +528,7 @@ class DotProductAttentionTest(jtu.JaxTestCase):
       self.assertArraysAllClose(key_grad_ref, key_grad, rtol=1e-2, atol=1e-2)
       self.assertArraysAllClose(value_grad_ref, value_grad, rtol=1e-2, atol=1e-2)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_sdpa_var_seq(self):
     if jax.device_count() < 4:
       self.skipTest("Requires more than 4 devices.")
@@ -537,11 +563,11 @@ class DotProductAttentionTest(jtu.JaxTestCase):
   @jtu.sample_product(
       broadcast_dims=[(), (0,), (1,), (0,1)],
   )
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_sdpa_broadcast_bias_and_dbias(self, broadcast_dims):
     if jax.device_count() < 4:
       self.skipTest("Requires more than 4 devices.")
-    if not jtu.is_cuda_compute_capability_at_least("9.0"):
+    if _is_cuda_older_than_hopper():
       self.skipTest("Requires at least Hopper arch")
 
     k1, k2, k3, k4, k5 = jax.random.split(jax.random.key(0), 5)
@@ -612,7 +638,7 @@ class DotProductAttentionTest(jtu.JaxTestCase):
   @jtu.sample_product(
       batch_size=[1, 16],
   )
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_sdpa_dbias(self, batch_size: int):
     if jax.device_count() < 4:
       self.skipTest("Requires more than 4 devices.")
@@ -648,7 +674,7 @@ class DotProductAttentionTest(jtu.JaxTestCase):
     dbias_ans = jnp.squeeze(dbias_ans, axis=1)
     self.assertArraysAllClose(dbias_ans, dbias_ref)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_sdpa_sliding_window_length(self):
     if jax.device_count() < 4:
       self.skipTest("Requires more than 4 devices.")
@@ -686,10 +712,12 @@ class DotProductAttentionTest(jtu.JaxTestCase):
       num_kv_heads=[4, 2],
       mask_type=[MaskType.NO_MASK, MaskType.PADDING_CAUSAL],
   )
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_sdpa_packed_layout(self, num_kv_heads, mask_type):
     if jax.device_count() < 4:
       self.skipTest("Requires more than 4 devices.")
+    if jtu.is_device_rocm():
+      self.skipTest("hipDNN has no engine for the packed layout.")
     if not jtu.is_cuda_compute_capability_at_least("9.0"):
       self.skipTest("Requires at least Hopper arch")
     num_heads = 4
@@ -842,7 +870,7 @@ class DotProductAttentionTest(jtu.JaxTestCase):
       self.assertArraysAllClose(key_grad_ref, key_grad, rtol=1e-2, atol=2e-2)
       self.assertArraysAllClose(value_grad_ref, value_grad, rtol=1e-2, atol=2e-2)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   @jtu.ignore_warning(category=DeprecationWarning,
                       message='`with mesh:` context manager')
   def test_sdpa_residual(self):
@@ -893,7 +921,7 @@ class DotProductAttentionTest(jtu.JaxTestCase):
       outs = jitted_sdpa_train(query, key, value, (grad, grad_stat))
       assert len(outs) == 2
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_sdpa_mla(self):
     if jax.device_count() < 4:
       self.skipTest("Requires more than 4 devices.")
@@ -901,9 +929,9 @@ class DotProductAttentionTest(jtu.JaxTestCase):
       cudnn_version = check_cudnn_version()
     except RuntimeError as e:
       self.skipTest(str(e))
-    if cudnn_version < 91000:
+    if jtu.is_device_cuda() and cudnn_version < 91000:
       self.skipTest("Requires >= cuDNN 9.10.0")
-    if not jtu.is_cuda_compute_capability_at_least("9.0"):
+    if _is_cuda_older_than_hopper():
       self.skipTest("Requires at least Hopper arch")
     k1, k2, k3 = jax.random.split(jax.random.key(0), 3)
     query = jax.random.normal(
@@ -944,7 +972,7 @@ class DotProductAttentionTest(jtu.JaxTestCase):
       out_ref = jitted_sdpa_inference_ref(query, key, value)
       self.assertArraysAllClose(out_ref, out, rtol=2e-2, atol=2e-2)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_sdpa_grad_sharded_regression_25986(self):
     """Regression test for https://github.com/jax-ml/jax/issues/25986.
 
@@ -996,7 +1024,7 @@ class DotProductAttentionTest(jtu.JaxTestCase):
     self.assertArraysAllClose(dk_ref, dk, rtol=2e-1, atol=2e-1)
     self.assertArraysAllClose(dv_ref, dv, rtol=2e-1, atol=2e-1)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_sdpa_shard_map_grad_regression_36008(self):
     """Regression test for https://github.com/jax-ml/jax/issues/36008.
 

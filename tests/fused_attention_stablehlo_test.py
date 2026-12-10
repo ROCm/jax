@@ -274,17 +274,33 @@ def sdpa_train_fp8(
   return out[0], (query_grad, key_grad, value_grad)
 
 
+def _fused_attention_skip_reason():
+  """Why the fused attention kernels cannot run on the device under test.
+
+  They come from cuDNN on CUDA and from hipDNN on ROCm. Returns None if they
+  can run.
+  """
+  if jtu.is_device_rocm():
+    return jtu.hipdnn_skip_reason()
+  if not jtu.is_cuda_compute_capability_at_least("8.0"):
+    return "Requires at least Ampere arch"
+  return None
+
+
+_HIPDNN_NO_FP8 = "hipDNN does not support FP8 attention."
+
+
 class DotProductAttentionTest(jtu.JaxTestCase):
   def setUp(self):
     super().setUp()
-    if not jtu.is_cuda_compute_capability_at_least("8.0"):
-      self.skipTest("Requires at least Ampere arch")
+    if reason := _fused_attention_skip_reason():
+      self.skipTest(reason)
     self.enter_context(jtu.ignore_warning(
         category=DeprecationWarning, message='`with mesh:` context manager'))
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_sdpa_large_head_size(self):
-    if not jtu.is_cuda_compute_capability_equal("9.0"):
+    if jtu.is_device_cuda() and not jtu.is_cuda_compute_capability_equal("9.0"):
       self.skipTest("Requires Hopper arch")
 
     B, T, N, H = 2, 64, 2, 256
@@ -309,6 +325,8 @@ class DotProductAttentionTest(jtu.JaxTestCase):
     self.assertArraysAllClose(grads_ref[2], grads_ans[2], rtol=2e-1, atol=2e-1)
 
   def test_sdpa_flex_attention(self):
+    if jtu.is_device_rocm():
+      self.skipTest("hipDNN does not support score_mod (flex attention).")
     if not jtu.is_cuda_compute_capability_at_least("9.0"):
       self.skipTest("Requires at least Hopper arch")
     try:
@@ -356,9 +374,11 @@ class DotProductAttentionTest(jtu.JaxTestCase):
       block_size=[64, 128],
       dtype=[jnp.float16, jnp.bfloat16]
   )
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_sdpa_paged_attention(self, batch_size, q_seq_len, kv_seq_len,
                                 num_heads, head_dim, block_size, dtype):
+    if jtu.is_device_rocm():
+      self.skipTest("hipDNN has no engine for paged attention.")
 
     keys = jax.random.split(jax.random.key(0), 5)
     blocks_per_batch = kv_seq_len // block_size
@@ -435,13 +455,13 @@ class DotProductAttentionBatchingTest(jtu.JaxTestCase):
     out_ref = jax.eval_shape(xla_fn, *args)
     self.assertEqual(self._shapes(out), self._shapes(out_ref))
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_jacobian(self):
     # The reported case: unbatched residuals with a batched cotangent.
     q, k, v = self._make_qkv()
     self._check_matches_xla(jax.jacobian, q, k, v)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_vmap_partial_in_axes(self):
     # Only query carries the vmap axis; its size (3) differs from the
     # per-example batch (2) so a mixed-up axis would change the shape.
@@ -450,7 +470,7 @@ class DotProductAttentionBatchingTest(jtu.JaxTestCase):
     self._check_matches_xla(
         lambda f: jax.vmap(f, in_axes=(0, None, None)), qb, k, v)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_vmap_of_vjp(self):
     # Shared primals, batched cotangents, decoupled from jacobian's basis.
     q, k, v = self._make_qkv()
@@ -464,7 +484,7 @@ class DotProductAttentionBatchingTest(jtu.JaxTestCase):
 
     self._check_matches_xla(transform, cts)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_vmap_of_grad(self):
     # A reduction cotangent reaches the backward batcher unbatched even
     # when all primals are batched.
@@ -477,7 +497,7 @@ class DotProductAttentionBatchingTest(jtu.JaxTestCase):
 
     self._check_matches_xla(transform, qb, kb, vb)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_jacobian_with_bias(self):
     # Bias with an explicit batch dim; also covers dbias labeling.
     q, k, v = self._make_qkv()
@@ -486,7 +506,7 @@ class DotProductAttentionBatchingTest(jtu.JaxTestCase):
     self._check_matches_xla(
         lambda f: jax.jacobian(partial(f, q, k, v)), bias)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_vmap_of_grad_shared_bias(self):
     # A batch-1 (shared) bias exercises the tile-and-resum dbias path.
     q, k, v = self._make_qkv()
@@ -501,7 +521,7 @@ class DotProductAttentionBatchingTest(jtu.JaxTestCase):
 
     self._check_matches_xla(transform, qb, kb, vb, bias)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_jacobian_with_mask(self):
     # mask= becomes a batch-1 bias internally (shared-bias tiling path).
     q, k, v = self._make_qkv()
@@ -509,7 +529,7 @@ class DotProductAttentionBatchingTest(jtu.JaxTestCase):
     self._check_matches_xla(
         lambda f: jax.jacobian(lambda q_: f(q_, k, v, mask=mask)), q)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_jacobian_gqa_unequal_seqlen(self):
     # GQA with unequal seq lengths so mixed-up dims cannot cancel out.
     keys = jax.random.split(jax.random.key(0), 3)
@@ -518,22 +538,22 @@ class DotProductAttentionBatchingTest(jtu.JaxTestCase):
     v = jax.random.normal(keys[2], (2, 6, 8, 32), dtype=jnp.float16)
     self._check_matches_xla(jax.jacobian, q, k, v)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_all_batched_vmap(self):
     # The previously working fully-batched case must stay intact.
     q, k, v = self._make_qkv()
     qb, kb, vb = (jnp.stack([x, x, x]) for x in (q, k, v))
     self._check_matches_xla(jax.vmap, qb, kb, vb)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_sdpa_mixed_batching_values(self):
     # Execution-mode companion of the trace-level tests above: checks
     # values, not just shapes. Lives in this class rather than
     # DotProductAttentionTest for its dtype promotion config: the xla
     # reference implementation of jax.nn.dot_product_attention promotes
     # bfloat16 logits to float32, which strict mode rejects.
-    if not jtu.is_cuda_compute_capability_at_least("8.0"):
-      self.skipTest("Requires at least Ampere arch")
+    if reason := _fused_attention_skip_reason():
+      self.skipTest(reason)
     if jtu.is_cuda_version_at_least(13, 0):
       self.skipTest("cuDNN creates no execution plans on CUDA 13.0.")
     keys = jax.random.split(jax.random.key(0), 3)
@@ -573,6 +593,8 @@ class DotProductAttentionF8BatchingTest(jtu.JaxTestCase):
 
   def setUp(self):
     super().setUp()
+    if jtu.is_device_rocm():
+      self.skipTest(_HIPDNN_NO_FP8)
     try:
       check_cudnn_version()
     except RuntimeError as e:
@@ -667,6 +689,8 @@ class DotProductAttentionF8Test(jtu.JaxTestCase):
 
   def setUp(self):
     super().setUp()
+    if jtu.is_device_rocm():
+      self.skipTest(_HIPDNN_NO_FP8)
     try:
       self.cudnn_version = check_cudnn_version()
     except RuntimeError as e:
@@ -876,7 +900,7 @@ class DotProductAttentionDbiasTest(jtu.JaxTestCase):
     return [jax.random.normal(key, (2, 4, 16, 32), dtype=jnp.float16)
             for key in keys]
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_bool_mask_only_skips_dbias(self):
     q, k, v = self._make_qkv()
     mask = jnp.tril(jnp.ones((4, 4), dtype=jnp.bool_))[None, None]
@@ -890,7 +914,7 @@ class DotProductAttentionDbiasTest(jtu.JaxTestCase):
     self.assertTrue(has_bias)
     self.assertFalse(has_dbias)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_bias_keeps_dbias(self):
     q, k, v = self._make_qkv()
     bias = jnp.zeros((1, 16, 4, 4), dtype=jnp.float16)
@@ -908,7 +932,7 @@ class DotProductAttentionDbiasTest(jtu.JaxTestCase):
     dbias = jax.eval_shape(jax.grad(f, argnums=3), q, k, v, bias)
     self.assertEqual(dbias.shape, bias.shape)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_bool_mask_with_bias_keeps_dbias(self):
     q, k, v = self._make_qkv()
     bias = jnp.zeros((1, 16, 4, 4), dtype=jnp.float16)
@@ -924,7 +948,7 @@ class DotProductAttentionDbiasTest(jtu.JaxTestCase):
     self.assertTrue(has_bias)
     self.assertTrue(has_dbias)
 
-  @jtu.run_on_devices("cuda")
+  @jtu.run_on_devices("cuda", "rocm")
   def test_float_mask_keeps_dbias(self):
     # A non-boolean mask is used as an additive term, so it is differentiable
     # and its gradient must remain available.

@@ -31,6 +31,7 @@ from jax._src.interpreters import batching
 from jax._src.interpreters import mlir
 from jax._src.lax import parallel as lax_parallel
 from jax._src.lib import cuda_versions
+from jax._src.lib import rocm_versions
 from jax._src.lib.mlir import ir
 from jax._src.lib.mlir.dialects import hlo
 from jax._src.sharding_impls import NamedSharding, PartitionSpec
@@ -349,6 +350,22 @@ def check_layout(query, key, value, bias, q_seqlen, kv_seqlen,
   check_seqlen_offsets(kv_offsets, "kv_offsets")
 
 
+def _is_rocm_backend() -> bool:
+  # On ROCm devices the custom calls of this module are run by hipDNN, where
+  # XLA is asked to use it (--xla_gpu_enable_hipdnn), and XLA reports an error
+  # for them where it is not: which library runs a call is XLA's decision.
+  return 'rocm' in xla_bridge.get_backend().platform_version
+
+def _check_is_hipdnn_attention(is_fp8, is_score_mod):
+  # What hipDNN has no graph for. Whether it has an engine for a graph it does
+  # have is its answer to XLA, which asks it when it compiles the custom call:
+  # the engines differ from one version of hipDNN to the next.
+  if is_fp8:
+    raise NotImplementedError("FP8 attention is not supported on ROCm.")
+  if is_score_mod:
+    raise NotImplementedError(
+        "score_mod (flex attention) is not supported on ROCm.")
+
 def check_is_flash_attention(
     query, key, value, layout: int, cudnn_version, has_bias, is_training,
     is_packed=False, is_paged_attention=False, is_fp8=False,
@@ -360,6 +377,13 @@ def check_is_flash_attention(
     else:
         _, T, _, qH = query.shape
         _, S, _, vH = value.shape
+
+    if _is_rocm_backend():
+      # On ROCm `cudnn_version` is the version of hipDNN, see
+      # check_cudnn_version(): the checks below, which go by the version of
+      # cuDNN and by the CUDA compute capability, do not apply.
+      _check_is_hipdnn_attention(is_fp8, is_score_mod)
+      return
 
     if is_cuda_compute_capability_equal("10.3") and cudnn_version < 91100:
       # cudnn support compute_cap 10.3 on cudnn 9.11+
@@ -406,6 +430,14 @@ def check_is_flash_attention(
             "Hopper architecture.")
 
 def check_cudnn_version():
+  if _is_rocm_backend():
+    # On ROCm the custom calls of this module are run by hipDNN, which has a
+    # version line of its own. Returning it keeps the call sites the same on
+    # both platforms: the checks that go by a version of cuDNN do not run on
+    # ROCm.
+    if rocm_versions is None:
+      raise RuntimeError("hipDNN is not detected.")
+    return rocm_versions.hipdnn_get_version()
   # check if cuDNN is installed
   if cuda_versions is None:
     raise RuntimeError("cuDNN is not detected.")
@@ -1307,7 +1339,7 @@ def _make_dot_product_attention_bwd_lower_wrapper(lower):
 def _register_fused_attention_primitive(
     name, *, abstract_eval, cuda_lowering, impl, lowering_impl,
     lowering_wrapper, batcher, static_argnums, infer_sharding_from_operands,
-    partition, sharding_rule):
+    partition, sharding_rule, platforms=("cuda",)):
   # Each fused-attention op is backed by two primitives: a core primitive that
   # lowers directly to the cuDNN custom call, and a wrapper primitive that also
   # carries the batching and custom-partitioning rules. Returns
@@ -1325,7 +1357,10 @@ def _register_fused_attention_primitive(
   core_p.multiple_results = True
   core_p.def_impl(functools.partial(dispatch.apply_primitive, core_p))
   core_p.def_abstract_eval(abstract_eval)
-  mlir.register_lowering(core_p, cuda_lowering, platform="cuda")
+  # The custom call is the same on every platform that has a DNN library for
+  # it: cuDNN runs it on CUDA, hipDNN on ROCm.
+  for platform in platforms:
+    mlir.register_lowering(core_p, cuda_lowering, platform=platform)
 
   wrapper_p = core.Primitive(name + "_wrapper")
   wrapper_p.multiple_results = True
@@ -1357,7 +1392,8 @@ _dot_product_attention_fwd_p, _dot_product_attention_fwd_p_wrapper = (
         static_argnums=(11, 12, 13, 14, 15, 16, 17, 18, 19),
         infer_sharding_from_operands=_dot_product_attention_fwd_infer_sharding_from_operands,
         partition=_dot_product_attention_fwd_partition,
-        sharding_rule=_dot_product_attention_fwd_shardy_rule))
+        sharding_rule=_dot_product_attention_fwd_shardy_rule,
+        platforms=("cuda", "rocm")))
 
 _dot_product_attention_bwd_p, _dot_product_attention_bwd_p_wrapper = (
     _register_fused_attention_primitive(
@@ -1371,7 +1407,8 @@ _dot_product_attention_bwd_p, _dot_product_attention_bwd_p_wrapper = (
         static_argnums=(14, 15, 16, 17, 18, 19, 20, 21),
         infer_sharding_from_operands=_dot_product_attention_bwd_infer_sharding_from_operands,
         partition=_dot_product_attention_bwd_partition,
-        sharding_rule=_dot_product_attention_bwd_shardy_rule))
+        sharding_rule=_dot_product_attention_bwd_shardy_rule,
+        platforms=("cuda", "rocm")))
 
 @functools.partial(custom_derivatives.custom_vjp, nondiff_argnums=(11, 12, 13, 14, 15, 16, 17, 18, 19, 20))
 def _dot_product_attention(query: Array,
@@ -2157,7 +2194,8 @@ def dot_product_attention(
     if score_mod is None and score_mod_args:
       raise ValueError(
         "score_mod_args must not be provided when score_mod is None.")
-    if score_mod is not None and cudnn_version < 91300:
+    if (score_mod is not None and cudnn_version < 91300 and
+        not _is_rocm_backend()):
       raise NotImplementedError(
         "Flex attention (score_mod) requires cuDNN version >= 9.13.")
 
