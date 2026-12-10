@@ -173,7 +173,7 @@ jobs:
           skip-download-jaxlib-and-plugins-from-gcs: ${{ inputs.skip-download-jaxlib-and-plugins-from-gcs }}
           gcs_download_uri: ${{ inputs.gcs_download_uri }}
           s3_download_uri: ${{ inputs.s3_download_uri }}
-          jax-jaxlib-source: ${{ inputs.jax-jaxlib-source }}
+          jax-jaxlib-source: ${{ inputs.jax-jaxlib-source || 'upstream' }}
       - name: Install TheRock (ROCm via pip)
         env:
           ROCM_TAG: ${{ inputs.rocm-tag }}
