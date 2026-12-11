@@ -28,6 +28,9 @@ set -exu -o history -o allexport
 
 source ./ci/utilities/prepare_rocm_tests.sh
 
+# Test: workaround for the compile abort (stale code after code-object reload).
+export HSA_DISABLE_FRAGMENT_ALLOCATOR=1
+
 # ==============================================================================
 # Run tests
 # ==============================================================================
