@@ -139,7 +139,7 @@ jobs:
     # Run in the rocmless build container (no ROCm baked in); ROCm is installed
     # per job from TheRock pip packages in the "Install TheRock" step below.
     container:
-      image: ghcr.io/rocm/jax-build-ubu24.rocmless@sha256:fe966c6f77ad7dcd279bad02833d4cd70f72a9cd87640912ae37b20b3de7edea
+      image: ghcr.io/rocm/jax-base-ubu24.therock-nightly-fragalloc-off:latest
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
