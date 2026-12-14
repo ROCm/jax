@@ -58,6 +58,10 @@ on:
         description: "Custom wheel version suffix, e.g. rc1 (needs artifact-type release) or .post3. Leave empty for normal builds."
         type: string
         default: ""
+      variant:
+        description: "TEST ONLY: wheel variant"
+        type: string
+        default: ""
       halt-for-connection:
         description: 'Should this workflow run wait for a remote connection?'
         type: choice
@@ -205,6 +209,12 @@ jobs:
         run: ./ci/build_rocm_artifacts.sh "$INPUTS_ARTIFACT"
         env:
           INPUTS_ARTIFACT: ${{ inputs.artifact }}
+      - name: TEST ONLY upload wheels
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheels-${{ inputs.artifact }}-${{ inputs.variant }}
+          path: dist/*.whl
+          retention-days: 3
       - name: Configure AWS Credentials
         if: ${{ inputs.upload_artifacts_to_s3 }}
         uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
