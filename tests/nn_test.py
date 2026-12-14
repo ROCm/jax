@@ -394,12 +394,6 @@ class NNFunctionsTest(jtu.JaxTestCase):
     use_cudnn = jtu.is_device_cuda() or jtu.is_hipdnn_enabled()
     if use_cudnn and (reason := _fused_attention_skip_reason()):
       raise unittest.SkipTest(reason)
-    if (jtu.is_hipdnn_enabled() and
-        ('bias' in mask_mode or 'custom' in mask_mode) and len(mask_mode) > 1):
-      # A boolean mask becomes a bias as well.
-      raise unittest.SkipTest(
-          "hipDNN has no backward attention engine for a bias together with "
-          "a causal or padding mask.")
 
     dtype = jnp.bfloat16
     S = T = 128 if use_cudnn else 32

@@ -362,10 +362,12 @@ def _is_rocm_backend() -> bool:
 _MIN_HIPDNN_VERSION = 500
 
 def _check_is_hipdnn_attention(
-    hipdnn_version, qH, has_bias, is_training, is_packed, is_paged_attention,
-    is_fp8, is_score_mod, mask_type, sliding_window_length):
-  # What hipDNN's attention engines run, as far as the call itself can tell.
-  # XLA asks hipDNN about every call when it compiles it.
+    hipdnn_version, is_packed, is_paged_attention, is_fp8, is_score_mod):
+  # The kinds of attention hipDNN does not run. Whether it has an engine for
+  # a call of a kind it does run (for its head dim, its masks, its layout) is
+  # not decided here: the engines change from one hipDNN to the next, and XLA
+  # asks hipDNN about every call when it compiles it. A call hipDNN has no
+  # engine for fails to compile, with an error that says so.
   if hipdnn_version < _MIN_HIPDNN_VERSION:
     major, minor, patch = (
         hipdnn_version // 10000, hipdnn_version // 100 % 100,
@@ -382,22 +384,11 @@ def _check_is_hipdnn_attention(
         "score_mod (flex attention) is not supported on ROCm.")
   if is_packed:
     raise NotImplementedError("Packed layout is not supported on ROCm.")
-  if not (qH <= 256 and qH % 8 == 0):
-    raise NotImplementedError(
-        f"The head dim must be <= 256 and a multiple of 8, but got {qH}.")
-  has_mask = (mask_type != MaskType.NO_MASK or
-              sliding_window_length is not None)
-  if is_training and has_bias and has_mask:
-    raise NotImplementedError(
-        "On ROCm the gradient of attention with a bias (or a boolean mask, "
-        "which becomes one) cannot be combined with a causal, padding or "
-        "sliding window mask.")
 
 def check_is_flash_attention(
     query, key, value, layout: int, cudnn_version, has_bias, is_training,
     is_packed=False, is_paged_attention=False, is_fp8=False,
-    is_score_mod=False, mask_type=MaskType.NO_MASK,
-    sliding_window_length=None, has_bias_operand=None):
+    is_score_mod=False):
     # Extract sequence length (T) and head dim (H) based on layout
     if layout == AttentionLayout.BNTH.value:
         _, _, T, qH = query.shape
@@ -407,17 +398,11 @@ def check_is_flash_attention(
         _, S, _, vH = value.shape
 
     if _is_rocm_backend():
-      # `has_bias` is true for every call of the regular attention: a call
-      # without a bias gets an empty placeholder array. What hipDNN can run
-      # depends on whether the custom call really has a bias operand.
-      if has_bias_operand is None:
-        has_bias_operand = has_bias
       # On ROCm `cudnn_version` is the version of hipDNN, see
-      # check_cudnn_version().
+      # check_cudnn_version(). The checks below go by the version of cuDNN and
+      # by the CUDA compute capability, and do not apply.
       _check_is_hipdnn_attention(
-          cudnn_version, qH, has_bias_operand, is_training, is_packed,
-          is_paged_attention, is_fp8, is_score_mod, mask_type,
-          sliding_window_length)
+          cudnn_version, is_packed, is_paged_attention, is_fp8, is_score_mod)
       return
 
     if is_cuda_compute_capability_equal("10.3") and cudnn_version < 91100:
@@ -503,9 +488,7 @@ def _dot_product_attention_fwd(
   check_is_flash_attention(
       query, key, value, layout, cudnn_version, bias is not None, False,
       get_max_seg_per_batch(q_offsets) > 1, check_is_paged_attention(page_table_k),
-      is_score_mod=score_mod is not None, mask_type=mask_type,
-      sliding_window_length=sliding_window_length,
-      has_bias_operand=variadic_args[0])
+      is_score_mod=score_mod is not None)
   outputs = _dot_product_attention_fwd_p_wrapper.bind(
       query, key, value, bias, q_seqlen, kv_seqlen, q_offsets, kv_offsets,
       page_table_k, page_table_v, *score_mod_args, scale=scale, seed=seed,
@@ -517,6 +500,70 @@ def _dot_product_attention_fwd(
   else:
     return outputs[0]
 
+# The gradient of attention with a bias and a mask on ROCm.
+#
+# hipDNN's backward attention engines take a bias or a mask (causal, padding
+# or sliding window), not both, unlike its forward engines and cuDNN's
+# backward engine. A mask is a bias that is very negative where a key must not
+# be attended to, which is how a boolean mask reaches the DNN library in the
+# first place (combine_bias_and_mask). So the masks are folded into the bias,
+# and the gradient is that of attention with the folded bias, a graph the
+# engines do run. The forward pass that belongs to a gradient is folded the
+# same way: both passes then compute with the same scores.
+#
+# (The head dims hipDNN's engines take are XLA's concern: it asks hipDNN about
+# every call, and pads the head dim of a call hipDNN only has an engine for at
+# a larger one.)
+
+def _hipdnn_folds_masks_into_bias(
+    variadic_args, mask_type, sliding_window_length, q_offsets):
+  has_bias, _ = variadic_args
+  has_mask = (mask_type != MaskType.NO_MASK or
+              sliding_window_length is not None)
+  # Packed sequences are told apart by their lengths: they keep them.
+  return (_is_rocm_backend() and has_bias and has_mask and
+          get_max_seg_per_batch(q_offsets) == 1)
+
+def _hipdnn_fold_masks_into_bias(
+    query, key, bias, q_seqlen, kv_seqlen, mask_type, layout,
+    sliding_window_length):
+  # Returns the bias with the masks of the call folded in, where it still is
+  # the bias (the keys a query attends to), and which queries are not padding
+  # (None unless there is a padding mask).
+  if layout == AttentionLayout.BNTH.value:
+    _, _, T, _ = query.shape
+    _, _, S, _ = key.shape
+  else:
+    _, T, _, _ = query.shape
+    _, S, _, _ = key.shape
+  # Everything has the rank of the bias, (B|1, N|1, T, S).
+  q_pos = jnp.arange(T)[np.newaxis, np.newaxis, :, np.newaxis]
+  k_pos = jnp.arange(S)[np.newaxis, np.newaxis, np.newaxis, :]
+  attended = jnp.ones((1, 1, T, S), dtype=np.bool_)
+  if mask_type in (MaskType.CAUSAL, MaskType.PADDING_CAUSAL):
+    attended = attended & (k_pos <= q_pos)
+  if sliding_window_length is not None:
+    # As in the DNN libraries, the window only bounds how far back a query
+    # attends: to the keys after pos - sliding_window_length. The causal mask
+    # is what keeps it from attending ahead.
+    attended = attended & (k_pos > q_pos - sliding_window_length)
+  valid_queries = None
+  if has_padding(mask_type):
+    attended = attended & (
+        k_pos < kv_seqlen[:, np.newaxis, np.newaxis, np.newaxis])
+    # The output of a query that is padding is zero. Its keys stay as the
+    # other masks leave them, so that its scores stay finite.
+    valid_queries = jnp.arange(T)[np.newaxis, :] < q_seqlen[:, np.newaxis]
+    if layout == AttentionLayout.BNTH.value:
+      valid_queries = valid_queries[:, np.newaxis, :, np.newaxis]
+    else:
+      valid_queries = valid_queries[:, :, np.newaxis, np.newaxis]
+  try:
+    masked = get_large_negative_number(bias.dtype)
+  except ValueError:
+    masked = jnp.asarray(-0.7 * dtypes.finfo(bias.dtype).max, bias.dtype)
+  return jnp.where(attended, bias, masked), attended, valid_queries
+
 def _dot_product_attention_fwd_rule(
     query, key, value, bias, q_seqlen, kv_seqlen, q_offsets, kv_offsets,
     page_table_k, page_table_v, score_mod_args, scale, seed, dropout_rate,
@@ -525,15 +572,24 @@ def _dot_product_attention_fwd_rule(
   # check if flash attention is supported for this attention pattern
   check_is_flash_attention(
       query, key, value, layout, cudnn_version, bias is not None, True,
-      get_max_seg_per_batch(q_offsets) > 1, is_score_mod=score_mod is not None,
-      mask_type=mask_type, sliding_window_length=sliding_window_length,
-      has_bias_operand=variadic_args[0])
+      get_max_seg_per_batch(q_offsets) > 1, is_score_mod=score_mod is not None)
+  fwd_bias, fwd_mask_type, fwd_window = bias, mask_type, sliding_window_length
+  valid_queries = None
+  if _hipdnn_folds_masks_into_bias(
+      variadic_args, mask_type, sliding_window_length, q_offsets):
+    fwd_bias, _, valid_queries = _hipdnn_fold_masks_into_bias(
+        query, key, bias, q_seqlen, kv_seqlen, mask_type, layout,
+        sliding_window_length)
+    fwd_mask_type, fwd_window = MaskType.NO_MASK, None
   outputs = _dot_product_attention_fwd_p_wrapper.bind(
-      query, key, value, bias, q_seqlen, kv_seqlen, q_offsets, kv_offsets,
+      query, key, value, fwd_bias, q_seqlen, kv_seqlen, q_offsets, kv_offsets,
       page_table_k, page_table_v, *score_mod_args, scale=scale, seed=seed,
-      dropout_rate=dropout_rate, variadic_args=variadic_args, mask_type=mask_type,
-      layout=layout, sliding_window_length=sliding_window_length,
-      score_mod=score_mod, is_training=True)
+      dropout_rate=dropout_rate, variadic_args=variadic_args,
+      mask_type=fwd_mask_type, layout=layout,
+      sliding_window_length=fwd_window, score_mod=score_mod, is_training=True)
+  if valid_queries is not None:
+    outputs = (jnp.where(valid_queries, outputs[0],
+                         jnp.zeros((), outputs[0].dtype)), outputs[1])
   res = (query, key, value, bias, q_seqlen, kv_seqlen, q_offsets,
          kv_offsets, page_table_k, page_table_v, score_mod_args, outputs[1], outputs[0])
   if return_residual:
@@ -549,14 +605,39 @@ def _dot_product_attention_bwd_rule(
    page_table_k, page_table_v, score_mod_args, activation, fwd_output) = res
   if return_residual:
     grad_output = grad_output[0]
+  bwd_bias, bwd_mask_type, bwd_window = bias, mask_type, sliding_window_length
+  attended = None
+  if _hipdnn_folds_masks_into_bias(
+      variadic_args, mask_type, sliding_window_length, q_offsets):
+    # See "The gradient of attention with a bias and a mask on ROCm" above.
+    bwd_bias, attended, valid_queries = _hipdnn_fold_masks_into_bias(
+        query, key, bias, q_seqlen, kv_seqlen, mask_type, layout,
+        sliding_window_length)
+    bwd_mask_type, bwd_window = MaskType.NO_MASK, None
+    if valid_queries is not None:
+      # The output of a query that is padding is zero whatever the operands
+      # are: nothing flows back through it.
+      grad_output = jnp.where(valid_queries, grad_output,
+                              jnp.zeros((), grad_output.dtype))
   grads = _dot_product_attention_bwd_p_wrapper.bind(
-      query, key, value, bias, q_seqlen, kv_seqlen, q_offsets, kv_offsets,
+      query, key, value, bwd_bias, q_seqlen, kv_seqlen, q_offsets, kv_offsets,
       page_table_k, page_table_v, activation, fwd_output, grad_output,
       *score_mod_args, scale=scale, seed=seed, dropout_rate=dropout_rate,
-      variadic_args=variadic_args, mask_type=mask_type, layout=layout,
-      sliding_window_length=sliding_window_length,
+      variadic_args=variadic_args, mask_type=bwd_mask_type, layout=layout,
+      sliding_window_length=bwd_window,
       score_mod=score_mod
   )
+  if attended is not None and len(grads) > 3:
+    # The gradient of the folded bias is that of the bias where a key is
+    # attended to. Where the masks broadcast the bias, it is summed up.
+    grad_bias = jnp.where(attended, grads[3], jnp.zeros((), grads[3].dtype))
+    broadcast_axes = tuple(
+        axis for axis, (size, folded_size) in
+        enumerate(zip(bias.shape, grad_bias.shape)) if size != folded_size)
+    if broadcast_axes:
+      grad_bias = jnp.sum(grad_bias, axis=broadcast_axes, keepdims=True,
+                          dtype=grad_bias.dtype)
+    grads = (*grads[:3], grad_bias, *grads[4:])
   grads = (*grads,) + (None,) * (11 - len(grads))
   return grads
 

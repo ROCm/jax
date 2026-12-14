@@ -247,6 +247,11 @@ def _run_worker(workload, xla_flags, extra_env=None):
 
 _ON = "--xla_gpu_enable_hipdnn=true"
 _OFF = "--xla_gpu_enable_hipdnn=false"
+# Without autotuning XLA does not time hipDNN's engines: every graph gets the
+# engine hipDNN ranks first, and every epilogue hipDNN accepts is fused.
+_ON_UNTIMED = _ON + " --xla_gpu_autotune_level=0"
+# hipDNN's convolution engines. XLA takes the faster one of a graph.
+_CONV_ENGINES = ("MIOPEN_ENGINE", "MIOPEN_ENGINE_DETERMINISTIC")
 
 
 def _a_library_that_is_not_hipdnn():
@@ -293,7 +298,18 @@ class RocmHipDnnTest(jtu.JaxTestCase):
     run = _run_worker("conv", _ON)
     self.assertResultsClose(run, 1e-3)
     # Selection: plans for the forward convolution and both gradients came
-    # from hipDNN's convolution engine, and the graphs were executed.
+    # from hipDNN's convolution engines, and the graphs were executed.
+    for graph in ("conv_fprop", "conv_dgrad", "conv_wgrad"):
+      self.assertIn(run.plans.get(graph), _CONV_ENGINES, msg=graph)
+      self.assertIn(graph, run.executed)
+    # The engines were chosen by running them.
+    self.assertIn("hipDNN plan measured: graph=conv_fprop", run.log)
+    self.assertTrue(run.hipdnn_loaded)
+
+  def test_convolutions_get_hipdnns_first_engine_without_autotuning(self):
+    self._require_hipdnn("miopen")
+    run = _run_worker("conv", _ON_UNTIMED)
+    self.assertResultsClose(run, 1e-3)
     self.assertEqual(
         {graph: run.plans.get(graph)
          for graph in ("conv_fprop", "conv_dgrad", "conv_wgrad")},
@@ -301,7 +317,36 @@ class RocmHipDnnTest(jtu.JaxTestCase):
          "conv_wgrad": "MIOPEN_ENGINE"})
     for graph in ("conv_fprop", "conv_dgrad", "conv_wgrad"):
       self.assertIn(graph, run.executed)
-    self.assertTrue(run.hipdnn_loaded)
+    self.assertNotIn("hipDNN plan measured", run.log)
+
+  def test_measurements_are_kept_in_the_autotune_cache(self):
+    self._require_hipdnn("miopen")
+    graphs = ("conv_fprop", "conv_dgrad", "conv_wgrad")
+    with tempfile.TemporaryDirectory() as cache_dir:
+      flags = f"{_ON} --xla_autotune_cache_dir={cache_dir}"
+      first = _run_worker("conv", flags)
+      self.assertResultsClose(first, 1e-3)
+      for graph in graphs:
+        self.assertIn(f"hipDNN plan measured: graph={graph}", first.log)
+      # One file per measured graph, in a directory of hipDNN's own.
+      kept = sorted(os.listdir(os.path.join(cache_dir, "hipdnn")))
+      for graph in graphs:
+        self.assertLen(
+            [name for name in kept if name.startswith(graph + "_")], 1,
+            msg=kept)
+
+      # The next process takes its engines from there and measures nothing.
+      second = _run_worker("conv", flags)
+      self.assertResultsClose(second, 1e-3)
+      for graph in graphs:
+        self.assertIn(
+            f"hipDNN plan from the measurement cache: graph={graph}",
+            second.log)
+        self.assertIn(graph, second.executed)
+      self.assertNotIn("hipDNN plan measured", second.log)
+      self.assertEqual(second.plans, first.plans)
+      self.assertEqual(
+          sorted(os.listdir(os.path.join(cache_dir, "hipdnn"))), kept)
 
   def test_convolutions_keep_miopen_when_disabled(self):
     for flags in (_OFF, ""):
@@ -317,10 +362,18 @@ class RocmHipDnnTest(jtu.JaxTestCase):
 
   def test_fused_convolutions(self):
     self._require_hipdnn("miopen")
-    run = _run_worker("conv_fused", _ON)
+    run = _run_worker("conv_fused", _ON_UNTIMED)
     self.assertResultsClose(run, 1e-3)
     self.assertEqual(run.plans.get("conv_fprop_bias_relu"), "MIOPEN_ENGINE")
     self.assertIn("conv_fprop_bias_relu", run.executed)
+    # With autotuning the bias and the activation run in hipDNN where that is
+    # faster than a kernel of XLA's after the convolution alone. Which one it
+    # is depends on the device; the results do not.
+    run = _run_worker("conv_fused", _ON)
+    self.assertResultsClose(run, 1e-3)
+    self.assertLen(run.executed, 2)
+    self.assertContainsSubset(
+        set(run.executed), {"conv_fprop", "conv_fprop_bias_relu"})
     # Without the flag the same program runs without hipDNN.
     run = _run_worker("conv_fused", _OFF)
     self.assertResultsClose(run, 1e-3)
@@ -334,7 +387,7 @@ class RocmHipDnnTest(jtu.JaxTestCase):
       # Half precision results carry half precision rounding.
       tolerance = 5e-2 if "float16" in name else 1e-3
       self.assertLess(err, tolerance, msg=name)
-    self.assertEqual(set(run.plans.values()), {"MIOPEN_ENGINE"})
+    self.assertContainsSubset(set(run.plans.values()), set(_CONV_ENGINES))
     self.assertContainsSubset(
         {"conv_fprop", "conv_dgrad", "conv_wgrad"}, set(run.executed))
     # Ten programs with one convolution each, and one with a convolution and
@@ -399,7 +452,11 @@ class RocmHipDnnTest(jtu.JaxTestCase):
     run = _run_worker(
         "layer_norm", _ON + " --xla_gpu_enable_cudnn_layer_norm=true")
     self.assertResultsClose(run, 1e-3)
-    self.assertEqual(run.plans.get("layer_norm_infer"), "HIP_MLOPS_ENGINE")
+    # The layer norm engine of hipDNN's kernel provider. It was
+    # HIP_MLOPS_ENGINE before the provider had an engine per operation
+    # (hipkernel:LayernormFwd).
+    self.assertRegex(run.plans.get("layer_norm_infer", ""),
+                     r"^(HIP_MLOPS_ENGINE|hipkernel:Layernorm\w*)$")
     self.assertIn("layer_norm_infer", run.executed)
     # Either flag alone leaves the layer norm to XLA's own kernels.
     for flags in (_ON, _OFF + " --xla_gpu_enable_cudnn_layer_norm=true"):
@@ -514,10 +571,12 @@ class RocmVersionsTest(jtu.JaxTestCase):
 
 
 class RocmFusedAttentionCapabilityTest(jtu.JaxTestCase):
-  """Attention hipDNN has no engine for is turned down when it is traced.
+  """The kinds of attention hipDNN does not run are turned down when traced.
 
   Whether a call is one of these only depends on the call, so the tests need
-  neither the flag nor a process of their own.
+  neither the flag nor a process of their own. Head dims and combinations of
+  masks are not among them: XLA asks hipDNN about those when it compiles a
+  call (see HipdnnAttentionTest in fused_attention_stablehlo_test.py).
   """
 
   def setUp(self):
@@ -561,22 +620,24 @@ class RocmFusedAttentionCapabilityTest(jtu.JaxTestCase):
       fused_attention.dot_product_attention(
           q, k, v, fp8_params=fp8_params, use_fp8=True)
 
-  def test_head_dimension(self):
-    q, k, v = self._qkv(head_dim=20)
-    with self.assertRaisesRegex(NotImplementedError, "multiple of 8"):
-      jax.nn.dot_product_attention(q, k, v, implementation="cudnn")
-
-  def test_gradient_with_bias_and_causal_mask(self):
+  def test_packed_layout(self):
     q, k, v = self._qkv()
-    bias = jnp.zeros((1, 4, 16, 16), jnp.bfloat16)
+    # Two sequences of eight tokens in every batch entry.
+    offsets = jnp.asarray([[0, 8, -1]] * 2, jnp.int32)
+    lengths = jnp.full((2, 2), 8, jnp.int32)
+    with self.assertRaisesRegex(
+        NotImplementedError, "Packed layout is not supported on ROCm"):
+      fused_attention.dot_product_attention(
+          q, k, v, q_seqlen=lengths, kv_seqlen=lengths, q_offsets=offsets,
+          kv_offsets=offsets)
 
-    def loss(q):
-      out = jax.nn.dot_product_attention(
-          q, k, v, bias=bias, is_causal=True, implementation="cudnn")
-      return jnp.sum(out.astype(jnp.float32))
-
-    with self.assertRaisesRegex(NotImplementedError, "cannot be combined"):
-      jax.grad(loss)(q)
+  def test_head_dimension_is_not_checked_when_traced(self):
+    # Not a multiple of 8, and larger than any head dim cuDNN takes.
+    for head_dim in (20, 520):
+      q, k, v = self._qkv(head_dim=head_dim)
+      hlo = jax.jit(fused_attention.dot_product_attention).lower(
+          q, k, v).as_text()
+      self.assertIn("__cudnn$fmhaSoftmax", hlo)
 
 
 if __name__ == "__main__":

@@ -995,22 +995,52 @@ class HipdnnAttentionTest(jtu.JaxTestCase):
     return query, key, value
 
   @staticmethod
-  def _attention_ref(query, key, value, bias, is_causal, scale):
+  def _attention_ref(query, key, value, bias, is_causal, scale,
+                     sliding_window_length=None, q_seqlen=None,
+                     kv_seqlen=None):
     # sdpa_ref above replaces the caller's bias with the causal mask rather
-    # than adding to it, so a bias combined with a causal mask needs its own
+    # than adding to it, so a bias combined with masks needs its own
     # reference.
     logits = jnp.einsum("bqhd,bkhd->bhqk", query, key,
                         preferred_element_type=jnp.float32) * scale
     if bias is not None:
       logits += bias.astype(jnp.float32)
+    T, S = logits.shape[-2:]
+    row = jax.lax.broadcasted_iota(np.int32, (1, 1, T, S), 2)
+    col = jax.lax.broadcasted_iota(np.int32, (1, 1, T, S), 3)
+    attended = jnp.ones((1, 1, T, S), dtype=np.bool_)
     if is_causal:
-      T, S = logits.shape[-2:]
-      row = jax.lax.broadcasted_iota(np.int32, (T, S), 0)
-      col = jax.lax.broadcasted_iota(np.int32, (T, S), 1)
-      logits = jnp.where(col <= row, logits, -jnp.inf)
+      attended = attended & (col <= row)
+    if sliding_window_length is not None:
+      # The window only bounds how far back a query attends; the causal mask
+      # is what keeps it from attending ahead.
+      attended = attended & (col > row - sliding_window_length)
+    if kv_seqlen is not None:
+      attended = attended & (col < kv_seqlen[:, None, None, None])
+    logits = jnp.where(attended, logits, -jnp.inf)
     probs = jax.nn.softmax(logits, axis=-1).astype(query.dtype)
-    return jnp.einsum("bhqk,bkhd->bqhd", probs, value,
-                      preferred_element_type=jnp.float32).astype(query.dtype)
+    out = jnp.einsum("bhqk,bkhd->bqhd", probs, value,
+                     preferred_element_type=jnp.float32)
+    if q_seqlen is not None:
+      # The output of a query that is padding is zero.
+      valid = jax.lax.broadcasted_iota(np.int32, (1, T), 1) < q_seqlen[:, None]
+      out = jnp.where(valid[:, :, None, None], out, 0)
+    return out.astype(query.dtype)
+
+  def _train(self, attention, compiler_options, query, key, value, grad,
+             bias=None):
+    # The output of `attention` and the gradients of its operands for the
+    # output gradient `grad`. The gradient runs in the jitted function: the
+    # backward custom call needs the compiler options as well.
+    def train(query, key, value, grad, bias):
+      if bias is None:
+        out, vjp = jax.vjp(lambda q, k, v: attention(q, k, v, None),
+                           query, key, value)
+      else:
+        out, vjp = jax.vjp(attention, query, key, value, bias)
+      return out, vjp(grad.astype(out.dtype))
+    return jax.jit(train, compiler_options=compiler_options)(
+        query, key, value, grad, bias)
 
   @parameterized.product(
       dtype=[jnp.bfloat16, jnp.float16],
@@ -1094,6 +1124,110 @@ class HipdnnAttentionTest(jtu.JaxTestCase):
     self.assertArraysAllClose(out, out_ref, rtol=1e-2, atol=1e-2)
     for ans, ref in zip(grads, grads_ref):
       self.assertArraysAllClose(ans, ref, rtol=2e-1, atol=2e-1)
+
+  @parameterized.product(
+      # Not multiples of 8, which hipDNN's backward engines need, and more
+      # than the 256 cuDNN takes.
+      head_dim=[20, 30, 264],
+      dtype=[jnp.bfloat16, jnp.float16],
+  )
+  def test_sdpa_head_dims(self, head_dim, dtype):
+    query, key, value = self._qkv(dtype, T=64, S=64, H=head_dim)
+    grad = jax.random.normal(jax.random.key(1), query.shape, dtype=dtype)
+    scale = 1 / np.sqrt(head_dim)
+
+    out, grads = self._train(
+        lambda q, k, v, b: dot_product_attention(
+            q, k, v, b, scale=scale, dropout_rate=0),
+        self.HIPDNN_OPTIONS, query, key, value, grad)
+    out_ref, grads_ref = self._train(
+        partial(self._attention_ref, is_causal=False, scale=scale), None,
+        query, key, value, grad)
+    self.assertArraysAllClose(out, out_ref, rtol=2e-2, atol=2e-2)
+    for ans, ref in zip(grads, grads_ref, strict=True):
+      self.assertEqual(ans.shape, ref.shape)
+      self.assertArraysAllClose(ans, ref, rtol=5e-2, atol=5e-2)
+
+  @parameterized.product(
+      mask=["causal", "padding", "padding_causal", "sliding_window",
+            "causal_sliding_window"],
+      # A bias of every head, and one that broadcasts over the heads.
+      bias_heads=[4, 1],
+      head_dim=[64, 20],
+  )
+  def test_sdpa_training_with_bias_and_mask(self, mask, bias_heads, head_dim):
+    # hipDNN's backward engines take a bias or a mask. JAX folds the masks
+    # into the bias for them, see fused_attention_stablehlo.
+    dtype = jnp.bfloat16
+    query, key, value = self._qkv(dtype, B=3, T=64, S=64, H=head_dim)
+    T, S = query.shape[1], key.shape[1]
+    grad = jax.random.normal(jax.random.key(1), query.shape, dtype=dtype)
+    bias = jax.random.normal(
+        jax.random.key(2), (1, bias_heads, T, S), dtype=dtype)
+    scale = 1 / np.sqrt(head_dim)
+
+    is_causal = mask in ("causal", "padding_causal", "causal_sliding_window")
+    window = 5 if "sliding_window" in mask else None
+    q_seqlen = kv_seqlen = None
+    mask_type = MaskType.CAUSAL if is_causal else MaskType.NO_MASK
+    if mask in ("padding", "padding_causal"):
+      q_seqlen = jnp.asarray([T, T // 2, 7], dtype=jnp.int32)
+      kv_seqlen = jnp.asarray([S, S // 4, 9], dtype=jnp.int32)
+      mask_type = (MaskType.PADDING_CAUSAL if is_causal else MaskType.PADDING)
+
+    out, grads = self._train(
+        lambda q, k, v, b: dot_product_attention(
+            q, k, v, b, q_seqlen=q_seqlen, kv_seqlen=kv_seqlen, scale=scale,
+            mask_type=mask_type, dropout_rate=0,
+            sliding_window_length=window),
+        self.HIPDNN_OPTIONS, query, key, value, grad, bias)
+    out_ref, grads_ref = self._train(
+        partial(self._attention_ref, is_causal=is_causal, scale=scale,
+                sliding_window_length=window, q_seqlen=q_seqlen,
+                kv_seqlen=kv_seqlen),
+        None, query, key, value, grad, bias)
+    self.assertArraysAllClose(out, out_ref, rtol=2e-2, atol=2e-2)
+    # The gradients of the query, the key, the value and the bias.
+    self.assertLen(grads, 4)
+    for ans, ref in zip(grads, grads_ref, strict=True):
+      self.assertEqual(ans.shape, ref.shape)
+      self.assertArraysAllClose(ans, ref, rtol=5e-2, atol=5e-2)
+
+  @parameterized.product(head_dim=[48, 64], with_gradients=[False, True])
+  def test_sdpa_deterministic(self, head_dim, with_gradients):
+    # With xla_gpu_deterministic_ops XLA only uses the hipDNN engines that
+    # guarantee bit-reproducible results. They take few head dims (64 is one
+    # of them, 48 is not): XLA pads the head dim of the others.
+    dtype = jnp.bfloat16
+    query, key, value = self._qkv(dtype, T=64, S=64, H=head_dim)
+    grad = jax.random.normal(jax.random.key(1), query.shape, dtype=dtype)
+    options = {**self.HIPDNN_OPTIONS, "xla_gpu_deterministic_ops": True}
+    attention = lambda q, k, v, b: dot_product_attention(
+        q, k, v, b, scale=0.5, dropout_rate=0)
+    reference = partial(self._attention_ref, is_causal=False, scale=0.5)
+    if with_gradients:
+      run = lambda options: self._train(
+          attention, options, query, key, value, grad)
+      ref = self._train(reference, None, query, key, value, grad)
+    else:
+      run = lambda options: jax.jit(attention, compiler_options=options)(
+          query, key, value, None)
+      ref = jax.jit(reference)(query, key, value, None)
+    try:
+      first = run(options)
+    except jax.errors.JaxRuntimeError as e:
+      if "deterministic" in str(e):
+        self.skipTest("hipDNN has no deterministic attention engine.")
+      raise
+    ans_leaves = jax.tree.leaves(first)
+    ref_leaves = jax.tree.leaves(ref)
+    self.assertLen(ans_leaves, len(ref_leaves))
+    for ans, expected in zip(ans_leaves, ref_leaves):
+      self.assertArraysAllClose(ans, expected, rtol=5e-2, atol=5e-2)
+    # The same bits every time, also from a new compilation.
+    for _ in range(3):
+      for ans, again in zip(ans_leaves, jax.tree.leaves(run(options))):
+        self.assertArraysEqual(ans, again)
 
   def test_sdpa_needs_the_option(self):
     if jtu.is_hipdnn_enabled():
