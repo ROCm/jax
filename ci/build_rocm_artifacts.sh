@@ -86,6 +86,15 @@ case "${JAXCI_ROCM_WHEEL_VARIANT:-}" in
     "--bazel_options=--config=debug_symbols"
     "--bazel_options=--per_file_copt=xla/backends/gpu|xla/service/gpu|xla/stream_executor|jaxlib/@-g"
     "--bazel_options=--linkopt=-Wl,--build-id=sha1") ;;
+  linesonly) variant_flags=(
+    "--bazel_options=--strip=never"
+    "--bazel_options=--copt=-gline-tables-only"
+    "--bazel_options=--linkopt=-Wl,--build-id=sha1") ;;
+  combo) variant_flags=(
+    "--bazel_options=--copt=-gline-tables-only"
+    "--bazel_options=--config=debug_symbols"
+    "--bazel_options=--per_file_copt=xla/backends/gpu|xla/service/gpu|xla/stream_executor|jaxlib/@-g"
+    "--bazel_options=--linkopt=-Wl,--build-id=sha1") ;;
   asan) variant_flags=("--bazel_options=--config=asan_shared" "--bazel_options=--copt=-Xarch_device" "--bazel_options=--copt=-fno-sanitize=all") ;;
   *) echo "Error: Invalid JAXCI_ROCM_WHEEL_VARIANT: ${JAXCI_ROCM_WHEEL_VARIANT}"; exit 1 ;;
 esac
