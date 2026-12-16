@@ -90,6 +90,11 @@ case "${JAXCI_ROCM_WHEEL_VARIANT:-}" in
     "--bazel_options=--strip=never"
     "--bazel_options=--copt=-gline-tables-only"
     "--bazel_options=--linkopt=-Wl,--build-id=sha1") ;;
+  linesprof) variant_flags=(
+    "--bazel_options=--strip=never"
+    "--bazel_options=--copt=-gline-tables-only"
+    "--bazel_options=--copt=-fdebug-info-for-profiling"
+    "--bazel_options=--linkopt=-Wl,--build-id=sha1") ;;
   combo) variant_flags=(
     "--bazel_options=--copt=-gline-tables-only"
     "--bazel_options=--config=debug_symbols"
